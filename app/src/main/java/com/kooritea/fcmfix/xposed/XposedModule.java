@@ -38,6 +38,7 @@ public abstract class XposedModule {
 
     @SuppressLint("StaticFieldLeak")
     protected static Context context = null;
+    private static ClassLoader hostClassLoader = null;
     private static final ArrayList<XposedModule> instances = new ArrayList<>();
     private static boolean isInitReceiver = false;
     private static boolean configReadyDispatched = false;
@@ -47,14 +48,11 @@ public abstract class XposedModule {
     protected XposedModule(final ClassLoader classLoader) {
         this.classLoader = classLoader;
         instances.add(this);
+        if (hostClassLoader == null) {
+            hostClassLoader = classLoader;
+        }
         if (instances.size() == 1) {
             initContext(classLoader);
-        } else if (isContextUnlocked()) {
-            try {
-                onCanReadConfig();
-            } catch (Throwable e) {
-                printLog(String.valueOf(e.getMessage()));
-            }
         }
     }
 
@@ -63,12 +61,30 @@ public abstract class XposedModule {
     }
 
     /**
-     * On modern Android/system_server there may be no later ContextWrapper.attachBaseContext
+     * Called by the libxposed entry point only after host-specific module constructors
+     * have finished. This avoids invoking subclass callbacks from the base constructor.
+     */
+    public static synchronized void activate() {
+        if (configReadyDispatched) {
+            return;
+        }
+        if (context == null && hostClassLoader != null) {
+            tryResolveContextNow(hostClassLoader);
+        }
+        if (isContextUnlocked()) {
+            callAllOnCanReadConfig();
+        }
+    }
+
+    /**
+     * On Android 16/system_server there may be no later ContextWrapper.attachBaseContext
      * callback after the module is loaded. Try ActivityThread immediately first and retain the
      * historical attachBaseContext hook as a fallback.
      */
     private static void initContext(final ClassLoader classLoader) {
-        if (tryResolveContextNow(classLoader)) {
+        tryResolveContextNow(classLoader);
+
+        if (context != null) {
             return;
         }
 
@@ -79,6 +95,7 @@ public abstract class XposedModule {
                         protected void afterHookedMethod(MethodHookParam param) {
                             if (context == null && param.thisObject instanceof Context) {
                                 acceptContext((Context) param.thisObject);
+                                activate();
                             }
                         }
                     });
@@ -88,6 +105,9 @@ public abstract class XposedModule {
     }
 
     private static boolean tryResolveContextNow(ClassLoader classLoader) {
+        if (context != null) {
+            return true;
+        }
         try {
             Class<?> activityThread = XposedHelpers.findClass("android.app.ActivityThread", classLoader);
 
@@ -122,9 +142,7 @@ public abstract class XposedModule {
         context = candidate;
         printLog("Context ready: " + context.getPackageName());
 
-        if (isContextUnlocked()) {
-            callAllOnCanReadConfig();
-        } else {
+        if (!isContextUnlocked()) {
             try {
                 IntentFilter filter = new IntentFilter(Intent.ACTION_USER_UNLOCKED);
                 if (Build.VERSION.SDK_INT >= 33) {
@@ -160,8 +178,6 @@ public abstract class XposedModule {
         if ("android".equals(getSelfPackageName())) {
             new Thread(() -> {
                 try {
-                    // Keep the original conservative post-boot guard. The core hooks are already
-                    // installed; they become active after system_server has settled.
                     Thread.sleep(60000);
                     isBootComplete = true;
                     printLog("Boot Complete / hooks active");
@@ -225,7 +241,7 @@ public abstract class XposedModule {
                     context.unregisterReceiver(unlockBroadcastReceive);
                 } catch (Throwable ignored) {
                 }
-                callAllOnCanReadConfig();
+                activate();
             }
         }
     };
@@ -295,7 +311,7 @@ public abstract class XposedModule {
         if (notificationManager == null) {
             return;
         }
-        NotificationChannel channel = notificationManager.getNotificationChannel("FCMfix");
+        NotificationChannel channel = notificationManager.getNotificationChannel("fcmfix");
         if (channel != null) {
             notificationManager.deleteNotificationChannel(channel.getId());
         }
