@@ -1,9 +1,11 @@
-name: Android CI
+name: Android 16 CI
 
 on:
   workflow_dispatch:
   push:
-    branches: [ "main" ]
+    branches:
+      - main
+      - android16-lineage23.2-fix
 
 jobs:
   build:
@@ -11,40 +13,27 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Setup JDK
+      - name: Setup JDK 21
         uses: actions/setup-java@v5
         with:
-          java-version: "25"
+          java-version: "21"
           distribution: "temurin"
           cache: gradle
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Retrieve version name
-        run: echo VERSION_NAME=$(date "+%Y%m%d")_$(echo ${{ github.event.head_commit.id }} | head -c 7) >> $GITHUB_ENV
+      - name: Build Android 16 debug and release APKs
+        run: ./gradlew --stacktrace assembleDebug assembleRelease
 
-      - name: Retrieve version code
-        run: echo VERSION_CODE=$(cat ${{ github.workspace }}/app/build.gradle | grep "versionCode" | grep -Eo "[0-9]+") >> $GITHUB_ENV
-
-      - name: Set version name
-        run: sed -i "s/versionName \".*\"/versionName \"${{ env.VERSION_NAME }}\"/" ${{ github.workspace }}/app/build.gradle
-
-      - name: Build with Gradle
-        run: ./gradlew assembleRelease
-
-      - name: Setup build tool version variable
-        shell: bash
-        run: |
-          BUILD_TOOL_VERSION=$(ls /usr/local/lib/android/sdk/build-tools/ | tail -n 1)
-          echo "BUILD_TOOL_VERSION=$BUILD_TOOL_VERSION" >> $GITHUB_ENV
-          echo Last build tool version is: $BUILD_TOOL_VERSION
-
-      - name: Rename
-        run: mv ${{ github.workspace }}/app/build/outputs/apk/release/app-release-unsigned.apk ${{ github.workspace }}/app/build/outputs/apk/release/FCMfix-ci-${{ env.VERSION_NAME }}.apk
-
-      - name: Upload built apk
+      - name: Upload installable debug APK
         uses: actions/upload-artifact@v7
         with:
-          name: release
-          path: ${{ github.workspace }}/app/build/outputs/apk/release/FCMfix-ci-${{ env.VERSION_NAME }}.apk
+          name: FCMfix-A16-Lineage23.2-debug-installable
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: FCMfix-A16-Lineage23.2-release-unsigned
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
