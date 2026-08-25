@@ -1,5 +1,6 @@
 package com.kooritea.fcmfix.xposed;
 
+import android.app.Activity;
 import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
@@ -12,217 +13,250 @@ import android.os.Build;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 
-import java.lang.reflect.Method;
-import java.lang.reflect.Parameter;
 import com.kooritea.fcmfix.libxposed.XC_MethodHook;
 import com.kooritea.fcmfix.libxposed.XposedBridge;
 import com.kooritea.fcmfix.libxposed.XposedHelpers;
-
 import com.kooritea.fcmfix.util.IceboxUtils;
-import com.kooritea.fcmfix.util.XposedUtils;
+
+import java.lang.reflect.Method;
 
 public class BroadcastFix extends XposedModule {
 
     public BroadcastFix(ClassLoader classLoader) {
         super(classLoader);
-        try{
-            this.startHookBroadcastIntentLocked();
-        }catch (Throwable e) {
-            printLog("h00k error broadcastIntentLocked:" + e.getMessage());
+        try {
+            startHookBroadcastIntentLocked();
+        } catch (Throwable e) {
+            printLog("core broadcast hook error: " + e);
+        }
+
+        // Optional diagnostic feature. Failure here must never disable the core FCM fix.
+        try {
+            startHookScheduleResultTo();
+        } catch (Throwable e) {
+            printLog("scheduleResultTo hook unavailable: " + e.getMessage());
         }
     }
 
-    protected void startHookBroadcastIntentLocked(){
-        Method targetMethod = null;
-        int intent_args_index = 0;
-        int appOp_args_index = 0;
-        if(Build.VERSION.SDK_INT >= 35){
-            targetMethod = XposedUtils.tryFindMethodMostParam(classLoader,"com.android.server.am.BroadcastController","broadcastIntentLocked");
-            if(targetMethod != null){
-                if(Build.VERSION.SDK_INT >= 35){
-                    intent_args_index = 3;
-                    appOp_args_index = 13;
-                }
-            }
-        }
-        if(targetMethod == null){
-            targetMethod = XposedUtils.tryFindMethodMostParam(classLoader,"com.android.server.am.ActivityManagerService","broadcastIntentLocked");
-            if(targetMethod != null){
-                Parameter[] parameters = targetMethod.getParameters();
-                if(Build.VERSION.SDK_INT == Build.VERSION_CODES.Q){
-                    intent_args_index = 2;
-                    appOp_args_index = 9;
-                }else if(Build.VERSION.SDK_INT == Build.VERSION_CODES.R){
-                    intent_args_index = 3;
-                    appOp_args_index = 10;
-                }else if(Build.VERSION.SDK_INT == 31){
-                    intent_args_index = 3;
-                    if(parameters[11].getType() == int.class){
-                        appOp_args_index = 11;
-                    }
-                    if(parameters[12].getType() == int.class){
-                        appOp_args_index = 12;
-                    }
-                }else if(Build.VERSION.SDK_INT == 32){
-                    intent_args_index = 3;
-                    if(parameters[11].getType() == int.class){
-                        appOp_args_index = 11;
-                    }
-                    if(parameters[12].getType() == int.class){
-                        appOp_args_index = 12;
-                    }
-                }else if(Build.VERSION.SDK_INT == 33){
-                    intent_args_index = 3;
-                    appOp_args_index = 12;
-                } else if(Build.VERSION.SDK_INT == 34){
-                    intent_args_index = 3;
-                    if(parameters[12].getType() == int.class){
-                        appOp_args_index = 12;
-                    }
-                    if(parameters[13].getType() == int.class){
-                        appOp_args_index = 13;
-                    }
-                } else if(Build.VERSION.SDK_INT >= 35){
-                    intent_args_index = 3;
-                    if(parameters[12].getType() == int.class){
-                        appOp_args_index = 12;
-                    }
-                    if(parameters[13].getType() == int.class){
-                        appOp_args_index = 13;
-                    }
-                }
-                if(intent_args_index == 0 || appOp_args_index == 0){
-                    intent_args_index = 0;
-                    appOp_args_index = 0;
-                    for(int i = 0; i < parameters.length; i++){
-                        if("appOp".equals(parameters[i].getName()) && parameters[i].getType() == int.class){
-                            appOp_args_index = i;
-                        }
-                        if("intent".equals(parameters[i].getName()) && parameters[i].getType() == Intent.class){
-                            intent_args_index = i;
-                        }
-                    }
-                }
-            }
-        }
-        if(targetMethod != null && intent_args_index != 0 & appOp_args_index != 0 && targetMethod.getParameters()[intent_args_index].getType() == Intent.class && targetMethod.getParameters()[appOp_args_index].getType() == int.class){
-            createBroadcastIntentLockedHooker(intent_args_index,appOp_args_index,targetMethod);
-        } else {
-            printLog("broadcastIntentLocked h00k location lookup fails, FCMfix will not work.");
-        }
-    }
+    /**
+     * Android 16 moved/expanded broadcast internals over time. Do not depend on
+     * hard-coded parameter positions: hook every broadcastIntentLocked overload
+     * that actually contains an Intent parameter and discover that parameter by type.
+     */
+    protected void startHookBroadcastIntentLocked() {
+        Class<?> targetClass = null;
 
-    protected void createBroadcastIntentLockedHooker(int intent_args_index, int appOp_args_index, Method method){
+        if (Build.VERSION.SDK_INT >= 35) {
+            targetClass = XposedHelpers.findClassIfExists(
+                    "com.android.server.am.BroadcastController", classLoader);
+        }
+        if (targetClass == null) {
+            targetClass = XposedHelpers.findClassIfExists(
+                    "com.android.server.am.ActivityManagerService", classLoader);
+        }
+        if (targetClass == null) {
+            throw new NoSuchMethodError("BroadcastController/ActivityManagerService");
+        }
+
+        int hooked = 0;
+        for (Method method : targetClass.getDeclaredMethods()) {
+            if (!"broadcastIntentLocked".equals(method.getName())) {
+                continue;
+            }
+            int intentIndex = findIntentParameter(method);
+            if (intentIndex < 0) {
+                continue;
+            }
+            hookBroadcastMethod(method, intentIndex);
+            hooked++;
+        }
+
+        if (hooked == 0) {
+            throw new NoSuchMethodError(targetClass.getName() + "#broadcastIntentLocked(Intent...)");
+        }
+
         printLog("Android API: " + Build.VERSION.SDK_INT);
-        printLog("appOp_args_index: " + appOp_args_index);
-        printLog("intent_args_index: " + intent_args_index);
-        printLog("h00k target: " + method.getDeclaringClass().getName());
-        final int finalIntent_args_index = intent_args_index;
-        final int finalAppOp_args_index = appOp_args_index;
+        printLog("core broadcast hooks active: " + hooked + " on " + targetClass.getName());
+    }
 
-        XposedBridge.hookMethod(method,new XC_MethodHook() {
+    private int findIntentParameter(Method method) {
+        Class<?>[] types = method.getParameterTypes();
+        for (int i = 0; i < types.length; i++) {
+            if (Intent.class.isAssignableFrom(types[i])) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private void hookBroadcastMethod(Method method, int intentIndex) {
+        printLog("hook broadcastIntentLocked: args=" + method.getParameterCount()
+                + ", intent=" + intentIndex);
+
+        XposedBridge.hookMethod(method, new XC_MethodHook() {
             @Override
-            protected void beforeHookedMethod(MethodHookParam methodHookParam) {
-                if(!isBootComplete){
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (!isBootComplete || context == null) {
                     return;
                 }
-                if(methodHookParam.args[finalIntent_args_index] == null){
+                if (intentIndex >= param.args.length || !(param.args[intentIndex] instanceof Intent)) {
                     return;
                 }
-                Intent intent = (Intent) methodHookParam.args[finalIntent_args_index];
-                if((intent.getFlags() & Intent.FLAG_INCLUDE_STOPPED_PACKAGES) == 0 && isFCMIntent(intent)){
-                    String target;
-                    if (intent.getComponent() != null) {
-                        target = intent.getComponent().getPackageName();
-                    } else {
-                        target = intent.getPackage();
-                    }
-                    if(targetIsAllow(target)){
-                        int i = (Integer) methodHookParam.args[finalAppOp_args_index];
-                        if (i == -1) {
-                            methodHookParam.args[finalAppOp_args_index] = 11;
-                        }
-                        intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
-                        if (getBooleanConfig("includeIceBoxDisableApp",false) && !IceboxUtils.isAppEnabled(context, target)) {
-                            printLog("Waiting for IceBox to activate the app: " + target, true);
-                            methodHookParam.setResult(false);
-                            new Thread(() -> {
-                                IceboxUtils.activeApp(context, target);
-                                for (int i1 = 0; i1 < 300; i1++) {
-                                    if (!IceboxUtils.isAppEnabled(context, target)) {
-                                        try {
-                                            Thread.sleep(100);
-                                        } catch (Throwable e) {
-                                            printLog("Send Forced Start Broadcast Error: " + target + " " + e.getMessage(), true);
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                try {
-                                    if(IceboxUtils.isAppEnabled(context, target)){
-                                        printLog("Send Forced Start Broadcast: " + target, true);
-                                    }else{
-                                        printLog("Waiting for IceBox to activate the app timed out: " + target, true);
-                                    }
-                                    XposedBridge.invokeOriginalMethod(methodHookParam.method, methodHookParam.thisObject, methodHookParam.args);
-                                } catch (Throwable e) {
-                                    printLog("Send Forced Start Broadcast Error: " + target + " " + e.getMessage(), true);
-                                }
-                            }).start();
-                        }else{
-                            printLog("Send Forced Start Broadcast: " + target, true);
-                        }
-                        // cos15 unfreeze
-                        OplusProxyFix.unfreeze(target);
+
+                Intent intent = (Intent) param.args[intentIndex];
+                if (!isFCMIntent(intent)) {
+                    return;
+                }
+
+                String target = getTargetPackage(intent);
+                if (target == null || !targetIsAllow(target)) {
+                    return;
+                }
+
+                // Android 16 BroadcastController adds FLAG_EXCLUDE_STOPPED_PACKAGES later.
+                // Intent.isExcludingStopped() only treats EXCLUDE-alone as exclusion, so keeping
+                // INCLUDE set here continues to allow delivery to a stopped target application.
+                if ((intent.getFlags() & Intent.FLAG_INCLUDE_STOPPED_PACKAGES) == 0) {
+                    intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+                    printLog("Allow stopped-app FCM broadcast: " + target, true);
+                }
+
+                // IceBox support is best-effort. Do not replace the system_server method result
+                // (broadcastIntentLocked returns int on modern Android); doing so with a Boolean
+                // could corrupt the call on Android 16.
+                if (getBooleanConfig("includeIceBoxDisableApp", false)
+                        && !IceboxUtils.isAppEnabled(context, target)) {
+                    try {
+                        IceboxUtils.activeApp(context, target);
+                        printLog("Requested IceBox activation: " + target, true);
+                    } catch (Throwable t) {
+                        printLog("IceBox activation failed: " + target + " " + t.getMessage(), true);
                     }
                 }
+
+                // No-op on AOSP/LineageOS; active only when the Oplus hook has initialized.
+                OplusProxyFix.unfreeze(target);
             }
         });
     }
 
-    protected void startHookScheduleResultTo(){
-        Method method = XposedUtils.findMethod(XposedHelpers.findClass("com.android.server.am.BroadcastQueueModernImpl",classLoader),"scheduleResultTo",1);
-        XposedBridge.hookMethod(method,new XC_MethodHook() {
+    private String getTargetPackage(Intent intent) {
+        if (intent.getComponent() != null) {
+            return intent.getComponent().getPackageName();
+        }
+        return intent.getPackage();
+    }
+
+    /**
+     * Android 16 LineageOS uses BroadcastQueueImpl.scheduleResultTo(BroadcastRecord).
+     * Keep older class names as fallbacks for Android 10-15.
+     */
+    protected void startHookScheduleResultTo() {
+        String[] classNames = new String[] {
+                "com.android.server.am.BroadcastQueueImpl",
+                "com.android.server.am.BroadcastQueueModernImpl"
+        };
+
+        Method target = null;
+        String targetClassName = null;
+        for (String className : classNames) {
+            Class<?> clazz = XposedHelpers.findClassIfExists(className, classLoader);
+            if (clazz == null) {
+                continue;
+            }
+            for (Method method : clazz.getDeclaredMethods()) {
+                if ("scheduleResultTo".equals(method.getName())
+                        && method.getParameterCount() == 1) {
+                    target = method;
+                    targetClassName = className;
+                    break;
+                }
+            }
+            if (target != null) {
+                break;
+            }
+        }
+
+        if (target == null) {
+            throw new NoSuchMethodError("BroadcastQueue*.scheduleResultTo");
+        }
+
+        final Method hookTarget = target;
+        final String hookClass = targetClassName;
+        XposedBridge.hookMethod(hookTarget, new XC_MethodHook() {
             @Override
-            protected void beforeHookedMethod(MethodHookParam methodHookParam) {
-                if(!isBootComplete){
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (!isBootComplete || context == null || param.args.length == 0 || param.args[0] == null) {
                     return;
                 }
-                if(methodHookParam.args[0] == null || XposedHelpers.getObjectField(methodHookParam.args[0],"resultTo") == null || XposedHelpers.getObjectField(methodHookParam.args[0],"intent") == null || XposedHelpers.getObjectField(methodHookParam.args[0],"resultCode") == null){
+                if (!getBooleanConfig("noResponseNotification", false)) {
                     return;
                 }
-                Intent intent = (Intent)XposedHelpers.getObjectField(methodHookParam.args[0],"intent");
-                int resultCode = (int) XposedHelpers.getObjectField(methodHookParam.args[0],"resultCode");
-                String packageName = intent.getPackage();
-                if(resultCode != -1 && getBooleanConfig("noResponseNotification",false) && targetIsAllow(packageName)){
-                    try{
-                        Intent notifyIntent = context.getPackageManager().getLaunchIntentForPackage(packageName);
-                        if(notifyIntent!=null){
-                            notifyIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                            PendingIntent pendingIntent = PendingIntent.getActivity(
-                                    context, 0, notifyIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-                            NotificationManagerCompat notificationManager = NotificationManagerCompat.from(context);
-                            createFcmfixChannel(notificationManager);
-                            NotificationCompat.Builder notification = new NotificationCompat.Builder(context, "FCMfix")
-                                    .setSmallIcon(android.R.drawable.ic_dialog_info)
-                                    .setContentTitle("FCM Message")
-                                    .setPriority(NotificationCompat.PRIORITY_DEFAULT);
-                            Bitmap icon = getAppIcon(packageName);
-                            if(icon != null){
-                                notification.setLargeIcon(icon);
-                            }
-                            notification.setContentIntent(pendingIntent).setAutoCancel(true);
-                            notificationManager.notify((int) System.currentTimeMillis(), notification.build());
-                        }else{
-                            printLog("Unable to obtain target app active: " + packageName,false);
-                        }
-                    }catch (Throwable e){
-                        printLog(e.getMessage(),false);
+
+                try {
+                    Object record = param.args[0];
+                    Object resultTo = XposedHelpers.getObjectField(record, "resultTo");
+                    Object rawIntent = XposedHelpers.getObjectField(record, "intent");
+                    Object rawResultCode = XposedHelpers.getObjectField(record, "resultCode");
+                    if (resultTo == null || !(rawIntent instanceof Intent) || !(rawResultCode instanceof Integer)) {
+                        return;
                     }
+
+                    Intent intent = (Intent) rawIntent;
+                    if (!isFCMIntent(intent)) {
+                        return;
+                    }
+
+                    int resultCode = (Integer) rawResultCode;
+                    String packageName = getTargetPackage(intent);
+                    if (packageName == null || !targetIsAllow(packageName)
+                            || resultCode == Activity.RESULT_OK) {
+                        return;
+                    }
+
+                    notifyNoResponse(packageName);
+                } catch (Throwable e) {
+                    printLog("scheduleResultTo diagnostics failed: " + e.getMessage());
                 }
             }
         });
+
+        printLog("no-response diagnostics hook: " + hookClass + "#scheduleResultTo");
+    }
+
+    private void notifyNoResponse(String packageName) {
+        try {
+            Intent notifyIntent = context.getPackageManager().getLaunchIntentForPackage(packageName);
+            if (notifyIntent == null) {
+                printLog("Unable to obtain launcher intent: " + packageName, false);
+                return;
+            }
+
+            notifyIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            PendingIntent pendingIntent = PendingIntent.getActivity(
+                    context,
+                    packageName.hashCode(),
+                    notifyIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+            NotificationManagerCompat notificationManager = NotificationManagerCompat.from(context);
+            createFcmfixChannel(notificationManager);
+            NotificationCompat.Builder notification = new NotificationCompat.Builder(context, "FCMfix")
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setContentTitle("FCM message not acknowledged")
+                    .setContentText(packageName)
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                    .setContentIntent(pendingIntent)
+                    .setAutoCancel(true);
+
+            Bitmap icon = getAppIcon(packageName);
+            if (icon != null) {
+                notification.setLargeIcon(icon);
+            }
+            notificationManager.notify((int) System.currentTimeMillis(), notification.build());
+        } catch (Throwable e) {
+            printLog("Unable to show FCM response notification: " + e.getMessage(), false);
+        }
     }
 
     private static Bitmap getAppIcon(String packageName) {
@@ -232,15 +266,14 @@ public class BroadcastFix extends XposedModule {
             Drawable drawable = pm.getApplicationIcon(appInfo);
             if (drawable instanceof BitmapDrawable) {
                 return ((BitmapDrawable) drawable).getBitmap();
-            } else {
-                Bitmap bitmap = Bitmap.createBitmap(
-                        drawable.getIntrinsicWidth(),
-                        drawable.getIntrinsicHeight(),
-                        Bitmap.Config.ARGB_8888);
-                drawable.setBounds(0, 0, bitmap.getWidth(), bitmap.getHeight());
-                drawable.draw(new android.graphics.Canvas(bitmap));
-                return bitmap;
             }
+
+            int width = Math.max(1, drawable.getIntrinsicWidth());
+            int height = Math.max(1, drawable.getIntrinsicHeight());
+            Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            drawable.setBounds(0, 0, width, height);
+            drawable.draw(new android.graphics.Canvas(bitmap));
+            return bitmap;
         } catch (Throwable e) {
             return null;
         }

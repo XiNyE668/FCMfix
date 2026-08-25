@@ -1,95 +1,101 @@
 package com.kooritea.fcmfix.xposed;
 
-import android.os.Build;
 import android.service.notification.NotificationListenerService;
 
-import java.lang.reflect.Method;
 import com.kooritea.fcmfix.libxposed.XC_MethodHook;
 import com.kooritea.fcmfix.libxposed.XposedBridge;
 import com.kooritea.fcmfix.libxposed.XposedHelpers;
 
-public class KeepNotification extends XposedModule{
+import java.lang.reflect.Method;
+
+public class KeepNotification extends XposedModule {
 
     public KeepNotification(ClassLoader classLoader) {
         super(classLoader);
         try {
-            this.startHook();
+            startHook();
         } catch (Throwable e) {
-            printLog("No Such Method com.android.server.notification.NotificationManagerService.cancelAllNotificationsInt");
+            printLog("NotificationManagerService.cancelAllNotificationsInt hook unavailable: " + e.getMessage());
         }
     }
 
-    protected void startHook() throws NoSuchMethodError, XposedHelpers.ClassNotFoundError {
-        Class<?> clazz = XposedHelpers.findClass("com.android.server.notification.NotificationManagerService",classLoader);
-        final Method[] declareMethods = clazz.getDeclaredMethods();
+    /**
+     * Android 16 LineageOS currently uses an 8-argument cancelAllNotificationsInt
+     * signature, but identify package/reason by parameter types instead of relying
+     * only on SDK-version-specific hard-coded indexes.
+     */
+    protected void startHook() {
+        Class<?> clazz = XposedHelpers.findClass(
+                "com.android.server.notification.NotificationManagerService", classLoader);
+
         Method targetMethod = null;
-        for(Method method : declareMethods){
-            if("cancelAllNotificationsInt".equals(method.getName())){
-                if(targetMethod == null || targetMethod.getParameterTypes().length < method.getParameterTypes().length){
-                    targetMethod = method;
-                }
+        for (Method method : clazz.getDeclaredMethods()) {
+            if (!"cancelAllNotificationsInt".equals(method.getName())) {
+                continue;
+            }
+            if (targetMethod == null
+                    || targetMethod.getParameterCount() < method.getParameterCount()) {
+                targetMethod = method;
             }
         }
-        if(targetMethod != null){
-            int pkg_args_index = 0;
-            int reason_args_index = 0;
-            if(Build.VERSION.SDK_INT == 30){
-                pkg_args_index = 2;
-                reason_args_index = 8;
-            }
-            if(Build.VERSION.SDK_INT == 31){
-                pkg_args_index = 2;
-                reason_args_index = 8;
-            }
-            if(Build.VERSION.SDK_INT == 32){
-                pkg_args_index = 2;
-                reason_args_index = 8;
-            }
-            if(Build.VERSION.SDK_INT == 33){
-                pkg_args_index = 2;
-                reason_args_index = 8;
-            }
-            if(Build.VERSION.SDK_INT == 34){
-                if(targetMethod.getParameterTypes().length == 10){
-                    pkg_args_index = 2;
-                    reason_args_index = 8;
-                }else if(targetMethod.getParameterTypes().length == 8){
-                    pkg_args_index = 2;
-                    reason_args_index = 7;
-                }
-            }
-            if(Build.VERSION.SDK_INT == 35){
-                pkg_args_index = 2;
-                reason_args_index = 7;
-            }
-            if(Build.VERSION.SDK_INT > 35){
-                pkg_args_index = 2;
-                reason_args_index = 7;
-            }
-            if(pkg_args_index == 0 || reason_args_index == 0){
-                throw new NoSuchMethodError();
-            }
-            int finalPkg_args_index = pkg_args_index;
-            int finalReason_args_index = reason_args_index;
-            XposedBridge.hookMethod(targetMethod,new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if(!isBootComplete){
-                        return;
-                    }
-                    if(getBooleanConfig("disableAutoCleanNotification",false) && targetIsAllow((String) param.args[finalPkg_args_index])){
-                        int reason = (int)param.args[finalReason_args_index];
-                        if(reason == NotificationListenerService.REASON_PACKAGE_CHANGED){
-                            param.setResult(null);
-                        }
-                        if(reason == 10020 || reason == 10021){ // cos15/oos15
-                            param.setResult(null);
-                        }
-                    }
-                }
-            });
-        }else{
-            throw new NoSuchMethodError();
+        if (targetMethod == null) {
+            throw new NoSuchMethodError(clazz.getName() + "#cancelAllNotificationsInt");
         }
+
+        Class<?>[] types = targetMethod.getParameterTypes();
+        int pkgIndex = -1;
+        int reasonIndex = -1;
+
+        // The first String is package name; a later String, when present, is channelId.
+        for (int i = 0; i < types.length; i++) {
+            if (pkgIndex < 0 && types[i] == String.class) {
+                pkgIndex = i;
+            }
+        }
+        // In AOSP/LineageOS the cancellation reason is the final int parameter.
+        for (int i = types.length - 1; i >= 0; i--) {
+            if (types[i] == int.class) {
+                reasonIndex = i;
+                break;
+            }
+        }
+
+        if (pkgIndex < 0 || reasonIndex < 0) {
+            throw new NoSuchMethodError("Unable to resolve package/reason parameters");
+        }
+
+        final int finalPkgIndex = pkgIndex;
+        final int finalReasonIndex = reasonIndex;
+        printLog("KeepNotification hook: args=" + targetMethod.getParameterCount()
+                + ", pkg=" + pkgIndex + ", reason=" + reasonIndex);
+
+        XposedBridge.hookMethod(targetMethod, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (!isBootComplete || context == null) {
+                    return;
+                }
+                if (finalPkgIndex >= param.args.length || finalReasonIndex >= param.args.length) {
+                    return;
+                }
+                if (!(param.args[finalPkgIndex] instanceof String)
+                        || !(param.args[finalReasonIndex] instanceof Integer)) {
+                    return;
+                }
+
+                String packageName = (String) param.args[finalPkgIndex];
+                int reason = (Integer) param.args[finalReasonIndex];
+                if (!getBooleanConfig("disableAutoCleanNotification", false)
+                        || !targetIsAllow(packageName)) {
+                    return;
+                }
+
+                if (reason == NotificationListenerService.REASON_PACKAGE_CHANGED
+                        || reason == 10020 || reason == 10021) {
+                    printLog("Keep notification for " + packageName + ", reason=" + reason, true);
+                    param.setResult(null);
+                }
+            }
+        });
     }
 }
