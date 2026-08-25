@@ -59,6 +59,9 @@ public class XposedMain extends io.github.libxposed.api.XposedModule {
         if (!hasMiui && !hasOplus) {
             XposedBridge.log("[FCMfix] AOSP/LineageOS mode: OEM hooks skipped");
         }
+
+        // Activate configuration callbacks only after all system_server modules exist.
+        XposedModule.activate();
     }
 
     @Override
@@ -70,6 +73,7 @@ public class XposedMain extends io.github.libxposed.api.XposedModule {
             XposedBridge.log("[FCMfix] GMS ready: initialize FCM reconnect/heartbeat compatibility");
             try {
                 new ReconnectManagerFix(param.getClassLoader());
+                XposedModule.activate();
             } catch (Throwable t) {
                 XposedBridge.log("[FCMfix] GMS hook initialization failed: " + t);
             }
@@ -80,6 +84,7 @@ public class XposedMain extends io.github.libxposed.api.XposedModule {
             XposedBridge.log("[FCMfix] MIUI PowerKeeper ready");
             try {
                 new PowerkeeperFix(param.getClassLoader());
+                XposedModule.activate();
             } catch (Throwable t) {
                 XposedBridge.log("[FCMfix] PowerKeeper hook initialization failed: " + t);
             }
